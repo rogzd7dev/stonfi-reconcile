@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stonfi-reconcile"
+version = "0.2.0"
+description = "Read-only STON.fi pool snapshot and reconciliation tool"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "stonfi-reconcile contributors" },
+]
+keywords = ["ston-fi", "ton", "defi", "reconciliation", "snapshot"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+]
+dependencies = []
+
+[tool.setuptools]
+py-modules = ["stonfi_reconcile"]
