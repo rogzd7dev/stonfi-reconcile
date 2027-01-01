@@ -7,8 +7,10 @@ API snapshots against each other; nothing is verified on-chain.
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -23,8 +25,22 @@ OPTIONAL_NUMERIC_FIELDS = ("lp_total_supply_usd", "lp_price_usd",
                            "volume_24h_usd", "apy_1d", "apy_7d", "apy_30d")
 
 
+_UINT = re.compile(r"[0-9]+")
+
+
 class ReconcileError(Exception):
     pass
+
+
+def _reject_constant(name):
+    raise ValueError("invalid JSON number " + name)
+
+
+def _loads(raw):
+    """Strict JSON: UTF-8 only, and no NaN or Infinity literals."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8")
+    return json.loads(raw, parse_constant=_reject_constant)
 
 
 def _ensure_parent(path):
@@ -39,11 +55,13 @@ def log_error(log_path, msg):
     Never raises: if the log file cannot be written, the message is
     still written to stderr so the failure stays visible.
     """
-    line = datetime.now(timezone.utc).isoformat() + " ERROR " + str(msg) + "\n"
+    line = (datetime.now(timezone.utc).isoformat() + " ERROR "
+            + " ".join(str(msg).split()) + "\n")
     if log_path:
         try:
             _ensure_parent(log_path)
-            with open(log_path, "a", encoding="utf-8") as f:
+            with open(log_path, "a", encoding="utf-8",
+                      errors="backslashreplace") as f:
                 f.write(line)
         except OSError:
             pass
@@ -64,7 +82,7 @@ def default_http_get(url):
 
 def parse_pools(raw):
     try:
-        data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+        data = _loads(raw)
     except Exception as e:
         raise ReconcileError("non-json response: " + str(e))
     if not isinstance(data, dict) or "pool_list" not in data:
@@ -85,6 +103,10 @@ def parse_pools(raw):
         for f in REQUIRED_FIELDS:
             if f not in p:
                 raise ReconcileError("pool missing field " + f + " at index " + str(i))
+            if not isinstance(p[f], str) or not _UINT.fullmatch(p[f]):
+                raise ReconcileError(
+                    "pool field " + f + " is not a non-negative integer string"
+                    + " at index " + str(i))
         out[addr] = {k: p.get(k) for k in TRACKED}
     return out
 
@@ -107,14 +129,16 @@ def fetch_pools(http_get=None, log_path=None):
 def fetch_pool_detail(address, http_get=None, log_path=None):
     getter = http_get or default_http_get
     try:
-        raw = getter(BASE + "/v1/pools/" + address)
-        data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+        data = _loads(getter(
+            BASE + "/v1/pools/" + urllib.parse.quote(address, safe="")))
     except Exception as e:
         err = ReconcileError("pool detail failure: " + str(e))
         log_error(log_path, str(err))
         raise _logged(err)
     if not isinstance(data, dict) or "pool" not in data or not isinstance(data["pool"], dict):
-        raise ReconcileError("pool detail missing pool field")
+        err = ReconcileError("pool detail missing pool field")
+        log_error(log_path, str(err))
+        raise _logged(err)
     return data["pool"]
 
 
@@ -137,27 +161,58 @@ def make_snapshot(pools, fetched_at=None, source_pool_count=None, limit=0):
 def save_snapshot(snap, path):
     _ensure_parent(path)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(snap, f, ensure_ascii=False, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False, sort_keys=True,
+                      allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_snapshot(path):
-    # fail-closed: corrupted JSON raises, caller must not overwrite old snapshot
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    # fail-closed: anything that is not a complete snapshot written by this
+    # version raises, and the caller must not overwrite the old snapshot
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        data = _loads(raw)
+    except (ValueError, RecursionError) as e:
+        raise ReconcileError("snapshot is not valid JSON: " + path + ": " + str(e))
     if not isinstance(data, dict) or "pools" not in data or not isinstance(data["pools"], dict):
         raise ReconcileError("snapshot missing pools field: " + path)
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise ReconcileError(
+            "unsupported snapshot schema_version "
+            + repr(data.get("schema_version")) + ": " + path)
+    if data.get("pool_count") != len(data["pools"]):
+        raise ReconcileError(
+            "snapshot pool_count " + repr(data.get("pool_count"))
+            + " does not match its " + str(len(data["pools"])) + " pools: " + path)
+    for addr, pool in data["pools"].items():
+        if not isinstance(pool, dict):
+            raise ReconcileError("snapshot pool " + addr + " is not an object: " + path)
     return data
 
 
-def _parse_time(value):
+def _parse_time(snap, which):
+    """A fetch time that cannot be compared is an error, never a skipped check."""
+    value = snap.get("fetched_at")
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        return None
+        parsed = None
+    if parsed is None or parsed.tzinfo is None:
+        raise ReconcileError(
+            which + " snapshot fetched_at is not an ISO 8601 time with a"
+            + " UTC offset: " + repr(value))
+    return parsed
 
 
 def _check_diff_compatible(old, new):
@@ -168,9 +223,7 @@ def _check_diff_compatible(old, new):
                 + " new=" + repr(new.get(key))
                 + " (old fetched_at=" + str(old.get("fetched_at"))
                 + ", new fetched_at=" + str(new.get("fetched_at")) + ")")
-    old_t = _parse_time(old.get("fetched_at"))
-    new_t = _parse_time(new.get("fetched_at"))
-    if old_t is not None and new_t is not None and old_t > new_t:
+    if _parse_time(old, "old") > _parse_time(new, "new"):
         raise ReconcileError(
             "old snapshot is newer than new snapshot"
             + " (old fetched_at=" + str(old.get("fetched_at"))
@@ -196,6 +249,24 @@ def diff_snapshots(old, new):
             "new_fetched_at": new.get("fetched_at"),
             "old_source_pool_count": old.get("source_pool_count"),
             "new_source_pool_count": new.get("source_pool_count")}
+
+
+def _same_file(a, b):
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _print_json(obj):
+    """Print obj to stdout; a reader that closes early (head) is not an error."""
+    try:
+        print(json.dumps(obj, sort_keys=True, allow_nan=False), flush=True)
+    except BrokenPipeError:
+        # keep the interpreter from failing again when it flushes at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def main(argv=None):
@@ -233,8 +304,10 @@ def main(argv=None):
                 + " source_pools=" + str(snap["source_pool_count"])
                 + " fetched_at=" + snap["fetched_at"]
                 + " out=" + a.out + "\n")
-            print(json.dumps(snap, ensure_ascii=False, sort_keys=True))
+            _print_json(snap)
             return 0
+        if a.out and (_same_file(a.out, a.old) or _same_file(a.out, a.new)):
+            raise ReconcileError("--out would overwrite an input snapshot: " + a.out)
         old_snap = load_snapshot(a.old)
         new_snap = load_snapshot(a.new)
         d = diff_snapshots(old_snap, new_snap)
@@ -248,11 +321,11 @@ def main(argv=None):
             "diff added=" + str(d["added_count"])
             + " removed=" + str(d["removed_count"])
             + " changed=" + str(d["changed_count"]) + "\n")
-        print(json.dumps(d, ensure_ascii=False, sort_keys=True))
+        _print_json(d)
         return 0
-    except (ReconcileError, OSError, json.JSONDecodeError) as e:
+    except (ReconcileError, OSError, ValueError) as e:
         if not getattr(e, "logged", False):
-            sys.stderr.write("error: " + str(e) + "\n")
+            log_error(a.log, str(e))
         return 1
 
 

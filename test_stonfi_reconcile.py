@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -377,6 +379,155 @@ class Tests(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertNotIn("Traceback", err.getvalue())
         self.assertFalse(os.path.exists(target))
+
+    # ---- H: hostile or damaged input ----
+
+    def _cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = m.main([*argv, "--log", self.log])
+        return rc, out.getvalue(), err.getvalue()
+
+    def _write(self, name, data):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else json.dumps(data).encode())
+        return path
+
+    def _good(self, name="good.json", fetched_at="2026-12-31T00:00:00+00:00"):
+        return self._write(name, self._snap(fetched_at))
+
+    def _assert_one_logged_error(self, rc, out, err, expected):
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertIn(expected, err)
+        with open(self.log, encoding="utf-8") as f:
+            self.assertEqual(f.read(), err)
+        os.remove(self.log)
+
+    def test_h_required_fields_must_be_unsigned_integer_strings(self):
+        for field in m.REQUIRED_FIELDS:
+            for value in (None, "", "NaN", "-5", "1.5", " 1", "1\n", 100, [], "\u0661"):
+                bad = sample_pool("A1")
+                bad[field] = value
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(m.ReconcileError, field):
+                        m.parse_pools(payload([bad]))
+        for value in ("0", "9" * 60):
+            pools = m.parse_pools(payload([sample_pool("A1", reserve0=value)]))
+            self.assertEqual(pools["A1"]["reserve0"], value)
+
+    def test_h_nan_literal_in_response_rejected(self):
+        bad = sample_pool("A1")
+        bad["apy_1d"] = float("nan")
+        with self.assertRaisesRegex(m.ReconcileError, "NaN"):
+            m.parse_pools(payload([bad]))
+
+    def test_h_damaged_snapshots_give_one_logged_line(self):
+        snap = self._snap("2026-12-30T00:00:00+00:00")
+        cases = {
+            "not valid JSON": [b"\xff\xfe{}", b"[" * 200000, b"",
+                               json.dumps(snap).replace('"100"', "NaN").encode()],
+            "missing pools": [b"[]", b"{}", {**snap, "pools": []}],
+            "schema_version": [{**snap, "schema_version": 7},
+                               {k: v for k, v in snap.items() if k != "schema_version"}],
+            "pool_count": [{**snap, "pool_count": 9}],
+            "not an object": [{**snap, "pools": {"A1": ["x"]}}],
+            "fetched_at": [{**snap, "fetched_at": t}
+                           for t in (None, "soon", "2026-12-30T00:00:00", 5)],
+        }
+        good = self._good()
+        for expected, bodies in cases.items():
+            for i, body in enumerate(bodies):
+                with self.subTest(expected=expected, i=i):
+                    bad = self._write("bad.json", body)
+                    self._assert_one_logged_error(
+                        *self._cli("diff", "--old", bad, "--new", good), expected)
+
+    def test_h_two_unsupported_snapshots_do_not_diff(self):
+        snap = {**self._snap("2026-12-30T00:00:00+00:00"), "schema_version": 7}
+        a, b = self._write("a.json", snap), self._write("b.json", snap)
+        self._assert_one_logged_error(
+            *self._cli("diff", "--old", a, "--new", b), "schema_version")
+
+    def test_h_diff_out_never_overwrites_an_input(self):
+        old = self._good("old.json", "2026-12-30T00:00:00+00:00")
+        new = self._good("new.json")
+        link = os.path.join(self.dir, "hard.json")
+        os.link(old, link)
+        for target in (old, new, link, os.path.join(self.dir, ".", "old.json")):
+            with self.subTest(target=target):
+                self._assert_one_logged_error(
+                    *self._cli("diff", "--old", old, "--new", new, "--out", target),
+                    "overwrite")
+        self.assertEqual(m.load_snapshot(old)["pool_count"], 1)
+        self.assertEqual(m.load_snapshot(new)["pool_count"], 1)
+
+    def test_h_failed_save_keeps_old_file_and_leaves_no_temp(self):
+        path = self._good()
+        with open(path, "rb") as f:
+            before = f.read()
+        for bad in (chr(0xD800), float("nan"), object()):
+            with self.assertRaises((ValueError, TypeError)):
+                m.save_snapshot({"x": bad}, path)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.listdir(self.dir), ["good.json"])
+
+    def test_h_unencodable_address_is_a_logged_error(self):
+        orig = m.default_http_get
+        m.default_http_get = lambda url: payload([sample_pool(chr(0xD800))])
+        try:
+            result = self._cli("snapshot", "--out", os.path.join(self.dir, "s.json"))
+        finally:
+            m.default_http_get = orig
+        self._assert_one_logged_error(*result, "surrogates")
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_h_all_cli_failures_reach_the_log(self):
+        good = self._good()
+        self._assert_one_logged_error(
+            *self._cli("snapshot", "--out", "unused", "--limit", "-1"), "--limit")
+        self._assert_one_logged_error(
+            *self._cli("diff", "--old", os.path.join(self.dir, "absent"),
+                       "--new", good), "No such file")
+
+    def test_h_log_entry_is_one_line(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m.log_error(self.log, "first\nsecond " + chr(0xD800))
+        with open(self.log, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("\n"), 1)
+
+    def test_h_pool_detail_quotes_address_and_logs_bad_shape(self):
+        seen = []
+
+        def getter(url):
+            seen.append(url)
+            return b'{"pool": []}'
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(m.ReconcileError):
+                m.fetch_pool_detail("../x?y#z", http_get=getter, log_path=self.log)
+        self.assertEqual(seen, [m.BASE + "/v1/pools/..%2Fx%3Fy%23z"])
+        with open(self.log, encoding="utf-8") as f:
+            self.assertIn("pool detail missing pool field", f.read())
+
+    def test_h_closed_stdout_reader_is_not_an_error(self):
+        pools = m.parse_pools(payload([sample_pool("EQ%05d" % i) for i in range(3000)]))
+        empty = m.make_snapshot({}, fetched_at="2026-12-30T00:00:00+00:00")
+        full = m.make_snapshot(pools, fetched_at="2026-12-31T00:00:00+00:00")
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(m.__file__), "diff",
+             "--old", self._write("full.json", {**full, "fetched_at": empty["fetched_at"]}),
+             "--new", self._write("empty.json", {**empty, "fetched_at": full["fetched_at"]}),
+             "--log", self.log],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.stdout.close()
+        err = proc.stderr.read().decode()
+        proc.stderr.close()
+        self.assertEqual(proc.wait(), 0, err)
+        self.assertEqual(err, "diff added=0 removed=3000 changed=0\n")
 
 
 if __name__ == "__main__":

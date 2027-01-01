@@ -20,8 +20,9 @@ process.
   single pool detail record. Only GET requests are used.
 - Fail-closed validation: a response that is not JSON, has an empty pool
   list, repeats a pool address, carries a missing or invalid address, or
-  contains a pool with a missing required field raises an error instead
-  of producing partial data.
+  contains a pool whose required field is missing, null or not a
+  non-negative integer string raises an error instead of producing
+  partial data. A failed request is not retried; run the command again.
 - Optional value fields: USD-denominated, APY and volume fields may be
   absent from a pool record; they are then stored as null, and the
   snapshot records how many pools are missing each such field.
@@ -29,12 +30,14 @@ process.
   a snapshot is written to a temporary file, flushed and synced to disk,
   then renamed over the target path, so a failed run never leaves a
   half-written snapshot behind.
-- Fail-closed snapshot loading: a corrupted snapshot raises an error on
-  load, and the previous good snapshot is left untouched.
+- Fail-closed snapshot loading: a snapshot that is corrupted, has an
+  unsupported schema version, or holds a different number of pools than
+  it states raises an error on load, and the previous good snapshot is
+  left untouched.
 - Checked diffing: two snapshots can only be diffed when their schema
   version and limit agree, and when the older snapshot was not fetched
   after the newer one; otherwise an error naming both fetch timestamps
-  is raised. The source pool count may differ between the two
+  is raised. A fetch time that cannot be read is an error too. The source pool count may differ between the two
   snapshots: pools present in only one snapshot are reported as added
   or removed, and the diff output records both snapshots' fetch
   timestamps and source pool counts. When the snapshots were taken
@@ -76,9 +79,10 @@ A snapshot is a JSON object with these top-level fields:
 - limit: the limit applied to this snapshot (0 means no limit)
 - missing_counts: for each optional USD, APY and volume field, how many
   stored pools have no value for it
-
-In a full snapshot of 52,088 pools, 51,436 pools had no volume_24h_usd value; those pools are recorded with a null value for that field, not 0.
 - pools: pool records keyed by pool address
+
+In a full snapshot of 52,088 pools, 51,436 pools had no volume_24h_usd
+value; those pools are recorded with a null value for that field, not 0.
 
 ## Usage
 
@@ -108,6 +112,9 @@ file with `--out`:
 python3 stonfi_reconcile.py diff --old snapshots/snap1.json --new snapshots/snap2.json --out diffs/diff1.json
 ```
 
+The diff command refuses an `--out` path that is one of its two input
+snapshots.
+
 Errors are appended to the log file given by `--log` (default
 `logs/reconcile.log`) and also printed to stderr. On failure the command
 exits with status 1 and prints a single error line to stderr.
@@ -123,7 +130,7 @@ Run the full unit test suite with ResourceWarning promoted to an error:
 python3 -W error::ResourceWarning -m unittest test_stonfi_reconcile -v
 ```
 
-The suite currently contains 30 tests. The tests fake
+The suite currently contains 41 tests. The tests fake
 only the transport layer (the `http_get` callable); all parsing,
 snapshot, and diff logic under test is real. Coverage includes fetch
 plus snapshot readback with real values, diff of added, removed and
@@ -138,7 +145,10 @@ per-field missing counts, snapshot metadata checks (schema version,
 source pool count, limit, fetch-time ordering), and CLI behaviour
 (required arguments, negative limit rejection, complete untruncated JSON
 on stdout, diff written to an output file, and single-line stderr with
-no stack trace on failure).
+no stack trace on failure). Further tests feed the tool hostile or
+damaged input: null, negative and NaN reserves, truncated, non-UTF-8 and
+deeply nested snapshot files, unreadable fetch times, an output path that
+would overwrite an input, and a stdout reader that closes early.
 
 Continuous integration runs the same command on Python 3.11 and
 Python 3.12.
